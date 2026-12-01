@@ -12505,6 +12505,22 @@ string
 </tr>
 <tr>
 <td>
+<code>clusterNamespace</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ClusterNamespace is the namespace of the CephCluster and CephObjectStore that the account will be associated with.
+If not specified, the namespace of the CephObjectStoreAccount is used. When this differs from the account
+namespace, the account namespace must be listed in the CephObjectStore allowUsersInNamespaces field, or that
+field must contain &ldquo;*&rdquo;.
+This field is immutable.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>name</code><br/>
 <em>
 string

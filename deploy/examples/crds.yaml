@@ -13337,6 +13337,14 @@ spec:
                   x-kubernetes-validations:
                     - message: accountID is immutable
                       rule: self == oldSelf
+                clusterNamespace:
+                  description: |-
+                    ClusterNamespace is the namespace of the CephCluster and CephObjectStore that the account will be associated with.
+                    If not specified, the namespace of the CephObjectStoreAccount is used. When this differs from the account
+                    namespace, the account namespace must be listed in the CephObjectStore allowUsersInNamespaces field, or that
+                    field must contain "*".
+                    This field is immutable.
+                  type: string
                 name:
                   description: Name is the desired display name of the RGW account if different from the CephObjectStoreAccount CR name.
                   maxLength: 2048
@@ -13461,6 +13469,9 @@ spec:
               required:
                 - store
               type: object
+              x-kubernetes-validations:
+                - message: clusterNamespace is immutable
+                  rule: has(self.clusterNamespace) == has(oldSelf.clusterNamespace) && (!has(self.clusterNamespace) || self.clusterNamespace == oldSelf.clusterNamespace)
             status:
               description: ObjectStoreAccountStatus represents the status of a CephObjectStoreAccount resource
               properties:

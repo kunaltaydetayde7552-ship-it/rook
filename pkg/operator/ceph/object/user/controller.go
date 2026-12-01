@@ -557,12 +557,9 @@ func (r *ReconcileObjectStoreUser) initializeObjectStoreContext(u *cephv1.CephOb
 }
 
 func userInNamespaceAllowed(requestedNamespace string, allowedNamespaces []string) bool {
-	// Check if there is access to create the user in another namespace
-	for _, allowedNamespace := range allowedNamespaces {
-		if allowedNamespace == "*" || allowedNamespace == requestedNamespace {
-			log.NamespacedDebug(requestedNamespace, logger, "allow creating object user in namespace")
-			return true
-		}
+	if object.UserInNamespaceAllowed(requestedNamespace, allowedNamespaces) {
+		log.NamespacedDebug(requestedNamespace, logger, "allow creating object user in namespace")
+		return true
 	}
 	return false
 }
