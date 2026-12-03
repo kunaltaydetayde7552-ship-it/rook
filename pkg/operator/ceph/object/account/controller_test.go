@@ -18,6 +18,7 @@ package account
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +47,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -60,6 +62,24 @@ const (
 	"name": "updated-account"
 }`
 )
+
+type recordingFinalizerClient struct {
+	client.Client
+	patchedFinalizers [][]string
+}
+
+func (c *recordingFinalizerClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	c.patchedFinalizers = append(c.patchedFinalizers, append([]string(nil), obj.GetFinalizers()...))
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *recordingFinalizerClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := c.Client.Get(ctx, key, obj, opts...)
+	if err == nil {
+		obj.GetObjectKind().SetGroupVersionKind(cephv1.SchemeGroupVersion.WithKind("CephObjectStoreAccount"))
+	}
+	return err
+}
 
 var (
 	name      = "my-account"
@@ -395,6 +415,375 @@ func TestCephObjectStoreAccountController(t *testing.T) {
 		assert.Equal(t, "ROOT_ACCESS_KEY", rootSecret.StringData["AccessKey"])
 		assert.Equal(t, "ROOT_SECRET_KEY", rootSecret.StringData["SecretKey"])
 	})
+}
+
+func TestGetClusterNamespace(t *testing.T) {
+	account := &cephv1.CephObjectStoreAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "account-ns"}}
+	assert.Equal(t, "account-ns", getClusterNamespace(account))
+
+	account.Spec.ClusterNamespace = "cluster-ns"
+	assert.Equal(t, "cluster-ns", getClusterNamespace(account))
+}
+
+func TestValidateAccountNamespace(t *testing.T) {
+	deletionTime := metav1.Now()
+	tests := []struct {
+		name      string
+		accountNS string
+		clusterNS string
+		allowed   []string
+		deletion  *metav1.Time
+		wantError bool
+	}{
+		{name: "denied namespace", accountNS: "account-ns", clusterNS: "cluster-ns", wantError: true},
+		{name: "listed namespace success", accountNS: "account-ns", clusterNS: "cluster-ns", allowed: []string{"other", "account-ns"}},
+		{name: "wildcard success", accountNS: "account-ns", clusterNS: "cluster-ns", allowed: []string{"*"}},
+		{name: "same namespace exemption", accountNS: "cluster-ns", clusterNS: "cluster-ns", wantError: false},
+		{name: "deletion after allowlist removal", accountNS: "account-ns", clusterNS: "cluster-ns", deletion: &deletionTime},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &cephv1.CephObjectStoreAccount{ObjectMeta: metav1.ObjectMeta{Namespace: tc.accountNS, DeletionTimestamp: tc.deletion}, Spec: cephv1.ObjectStoreAccountSpec{ClusterNamespace: tc.clusterNS}}
+			store := &cephv1.CephObjectStore{ObjectMeta: metav1.ObjectMeta{Name: "store", Namespace: tc.clusterNS}, Spec: cephv1.ObjectStoreSpec{AllowUsersInNamespaces: tc.allowed}}
+			err := validateAccountNamespace(account, store)
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "allowUsersInNamespaces")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestReconcileObjectStoreAccountCrossNamespace(t *testing.T) {
+	ctx := t.Context()
+	accountNamespace := "account-ns"
+	clusterNamespace := "cluster-ns"
+	accountName := "cross-namespace-account"
+	storeName := "cross-namespace-store"
+	accountUID := types.UID("c1a2b3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d")
+
+	account := &cephv1.CephObjectStoreAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: cephv1.SchemeGroupVersion.String(), Kind: "CephObjectStoreAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       accountName,
+			Namespace:  accountNamespace,
+			UID:        accountUID,
+			Finalizers: []string{"cephobjectstoreaccount.ceph.rook.io"},
+		},
+		Spec: cephv1.ObjectStoreAccountSpec{
+			Store:            storeName,
+			ClusterNamespace: clusterNamespace,
+		},
+		Status: &cephv1.ObjectStoreAccountStatus{},
+	}
+	readyCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph", Namespace: clusterNamespace},
+		Status: cephv1.ClusterStatus{
+			Phase:      k8sutil.ReadyStatus,
+			CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"},
+		},
+	}
+	objectStore := &cephv1.CephObjectStore{
+		ObjectMeta: metav1.ObjectMeta{Name: storeName, Namespace: clusterNamespace},
+		Spec:       cephv1.ObjectStoreSpec{Gateway: cephv1.GatewaySpec{Port: 80}, AllowUsersInNamespaces: []string{"*"}},
+		Status:     &cephv1.ObjectStoreStatus{Info: map[string]string{"endpoint": "http://rook-ceph-rgw-cross-namespace-store.cluster-ns:80"}},
+	}
+	rgwPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "rook-ceph-rgw-cross-namespace-store-a-5fd6fb4489-xv65v",
+		Namespace: clusterNamespace,
+		Labels:    map[string]string{k8sutil.AppAttr: cephobject.AppName, "rgw": storeName},
+	}}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion,
+		&cephv1.CephObjectStoreAccount{}, &cephv1.CephObjectStoreAccountList{},
+		&cephv1.CephCluster{}, &cephv1.CephClusterList{},
+		&cephv1.CephObjectStore{}, &cephv1.CephObjectStoreList{},
+	)
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(account, readyCluster, objectStore, rgwPod).Build()
+
+	executor := &exectest.MockExecutor{
+		MockExecuteCommandWithOutput: func(command string, args ...string) (string, error) {
+			if args[0] == "status" {
+				return `{"fsid":"c47cac40-9bee-4d52-823b-ccd803ba5bfe","health":{"checks":{},"status":"HEALTH_OK"},"pgmap":{"num_pgs":100,"pgs_by_state":[{"state_name":"active+clean","count":100}]}}`, nil
+			}
+			return "", nil
+		},
+	}
+	clientset := test.New(t, 3)
+	c := &clusterd.Context{Executor: executor, RookClientset: rookclient.NewSimpleClientset(), Clientset: clientset}
+	_, err := clientset.CoreV1().Secrets(clusterNamespace).Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph-mon", Namespace: clusterNamespace},
+		Data: map[string][]byte{
+			"fsid":         []byte("c47cac40-9bee-4d52-823b-ccd803ba5bfe"),
+			"mon-secret":   []byte("monsecret"),
+			"admin-secret": []byte("adminsecret"),
+		},
+		Type: k8sutil.RookType,
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	r := &ReconcileObjectStoreAccount{client: cl, scheme: s, context: c, opManagerContext: ctx, recorder: events.NewFakeRecorder(50)}
+	deterministicID, err := generateDeterministicAccountID(accountUID)
+	require.NoError(t, err)
+	newAccountJSON := fmt.Sprintf(`{"id": "%s", "name": "%s"}`, deterministicID, accountName)
+	rootUserJSON := fmt.Sprintf(`{"user_id": "%s", "display_name": "root-%s", "account_id": "%s", "keys": [{"access_key": "ROOT_ACCESS_KEY", "secret_key": "ROOT_SECRET_KEY"}]}`, accountUID, accountName, deterministicID)
+	newMultisiteAdminOpsCtxFunc = func(objContext *cephobject.Context, spec *cephv1.ObjectStoreSpec) (*cephobject.AdminOpsContext, error) {
+		mockClient := &cephobject.MockClient{MockDo: func(req *http.Request) (*http.Response, error) {
+			isUserAPI := strings.HasSuffix(req.URL.Path, "/admin/user")
+			isAccountAPI := strings.HasSuffix(req.URL.Path, "/admin/account")
+			if isAccountAPI && req.Method == http.MethodGet {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(bytes.NewReader([]byte(`{"Code":"NoSuchKey"}`)))}, nil
+			}
+			if isAccountAPI && req.Method == http.MethodPost {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte(newAccountJSON)))}, nil
+			}
+			if isAccountAPI && req.Method == http.MethodPut && req.URL.Query().Has("quota") {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte(`{}`)))}, nil
+			}
+			if isUserAPI && req.Method == http.MethodGet {
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(bytes.NewReader([]byte(`{"Code":"NoSuchUser"}`)))}, nil
+			}
+			if isUserAPI && req.Method == http.MethodPut {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte(rootUserJSON)))}, nil
+			}
+			return nil, fmt.Errorf("unexpected request: method %q path %q", req.Method, req.URL.Path)
+		}}
+		msContext, err := cephobject.NewMultisiteContext(c, r.clusterInfo, objectStore)
+		if err != nil {
+			return nil, err
+		}
+		adminClient, err := admin.New("rook-ceph-rgw-cross-namespace-store.cluster-ns.svc", "access", "secret", mockClient)
+		if err != nil {
+			return nil, err
+		}
+		return &cephobject.AdminOpsContext{Context: *msContext, AdminOpsUserAccessKey: "access", AdminOpsUserSecretKey: "secret", AdminOpsClient: adminClient}, nil
+	}
+	defer func() { newMultisiteAdminOpsCtxFunc = cephobject.NewMultisiteAdminOpsContext }()
+
+	res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: accountName, Namespace: accountNamespace}})
+	require.NoError(t, err)
+	assert.False(t, res.Requeue)
+	assert.Equal(t, clusterNamespace, r.clusterInfo.Namespace)
+
+	updatedAccount := &cephv1.CephObjectStoreAccount{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: accountName, Namespace: accountNamespace}, updatedAccount))
+	assert.Equal(t, k8sutil.ReadyStatus, updatedAccount.Status.Phase)
+	assert.Equal(t, deterministicID, updatedAccount.Status.AccountID)
+
+	accountSecret := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: generateRootUserSecretName(account), Namespace: accountNamespace}, accountSecret))
+	assert.Equal(t, accountNamespace, accountSecret.Namespace)
+	assert.Equal(t, account.UID, accountSecret.OwnerReferences[0].UID)
+	assert.Error(t, cl.Get(ctx, types.NamespacedName{Name: generateRootUserSecretName(account), Namespace: clusterNamespace}, &corev1.Secret{}))
+}
+
+type crossNamespaceAccountFixture struct {
+	ctx                  context.Context
+	client               client.Client
+	reconciler           *ReconcileObjectStoreAccount
+	account              *cephv1.CephObjectStoreAccount
+	accountDeleteCalled  bool
+	rootUserDeleteCalled bool
+}
+
+func newCrossNamespaceAccountFixture(t *testing.T, allowlist []string, deleting bool) *crossNamespaceAccountFixture {
+	t.Helper()
+	ctx := t.Context()
+	accountNamespace := "account-ns"
+	clusterNamespace := "cluster-ns"
+	storeName := "cross-namespace-store"
+	accountUID := types.UID("c1a2b3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d")
+	var deletionTimestamp *metav1.Time
+	if deleting {
+		deletionTime := metav1.Now()
+		deletionTimestamp = &deletionTime
+	}
+
+	account := &cephv1.CephObjectStoreAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: cephv1.SchemeGroupVersion.String(), Kind: "CephObjectStoreAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "cross-namespace-account-fixture",
+			Namespace:         accountNamespace,
+			UID:               accountUID,
+			Finalizers:        []string{"cephobjectstoreaccount.ceph.rook.io"},
+			DeletionTimestamp: deletionTimestamp,
+		},
+		Spec:   cephv1.ObjectStoreAccountSpec{Store: storeName, ClusterNamespace: clusterNamespace},
+		Status: &cephv1.ObjectStoreAccountStatus{},
+	}
+	if deleting {
+		account.Status.AccountID = "RGW12345678901234567"
+	}
+	readyCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph", Namespace: clusterNamespace},
+		Status: cephv1.ClusterStatus{
+			Phase:      k8sutil.ReadyStatus,
+			CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"},
+		},
+	}
+	objectStore := &cephv1.CephObjectStore{
+		ObjectMeta: metav1.ObjectMeta{Name: storeName, Namespace: clusterNamespace},
+		Spec: cephv1.ObjectStoreSpec{
+			Gateway:                cephv1.GatewaySpec{Port: 80},
+			AllowUsersInNamespaces: allowlist,
+		},
+		Status: &cephv1.ObjectStoreStatus{Info: map[string]string{"endpoint": "http://rook-ceph-rgw-cross-namespace-store.cluster-ns:80"}},
+	}
+	rgwPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "rook-ceph-rgw-cross-namespace-store-a-5fd6fb4489-xv65v",
+		Namespace: clusterNamespace,
+		Labels:    map[string]string{k8sutil.AppAttr: cephobject.AppName, "rgw": storeName},
+	}}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion,
+		&cephv1.CephObjectStoreAccount{}, &cephv1.CephObjectStoreAccountList{},
+		&cephv1.CephCluster{}, &cephv1.CephClusterList{},
+		&cephv1.CephObjectStore{}, &cephv1.CephObjectStoreList{},
+	)
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(account, readyCluster, objectStore, rgwPod).Build()
+	recordingClient := &recordingFinalizerClient{Client: cl}
+	executor := &exectest.MockExecutor{
+		MockExecuteCommandWithOutput: func(command string, args ...string) (string, error) {
+			if args[0] == "status" {
+				return `{"fsid":"c47cac40-9bee-4d52-823b-ccd803ba5bfe","health":{"checks":{},"status":"HEALTH_OK"},"pgmap":{"num_pgs":100,"pgs_by_state":[{"state_name":"active+clean","count":100}]}}`, nil
+			}
+			return "", nil
+		},
+	}
+	clientset := test.New(t, 3)
+	c := &clusterd.Context{Executor: executor, RookClientset: rookclient.NewSimpleClientset(), Clientset: clientset}
+	_, err := clientset.CoreV1().Secrets(clusterNamespace).Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rook-ceph-mon", Namespace: clusterNamespace},
+		Data: map[string][]byte{
+			"fsid":         []byte("c47cac40-9bee-4d52-823b-ccd803ba5bfe"),
+			"mon-secret":   []byte("monsecret"),
+			"admin-secret": []byte("adminsecret"),
+		},
+		Type: k8sutil.RookType,
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	fixture := &crossNamespaceAccountFixture{ctx: ctx, client: recordingClient, account: account}
+	r := &ReconcileObjectStoreAccount{client: recordingClient, scheme: s, context: c, opManagerContext: ctx, recorder: events.NewFakeRecorder(50)}
+	fixture.reconciler = r
+	newMultisiteAdminOpsCtxFunc = func(objContext *cephobject.Context, spec *cephv1.ObjectStoreSpec) (*cephobject.AdminOpsContext, error) {
+		mockClient := &cephobject.MockClient{MockDo: func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/admin/user") {
+				fixture.rootUserDeleteCalled = true
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+			}
+			if req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/admin/account") {
+				fixture.accountDeleteCalled = true
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+			}
+			return nil, fmt.Errorf("unexpected request: method %q path %q", req.Method, req.URL.Path)
+		}}
+		msContext, err := cephobject.NewMultisiteContext(c, r.clusterInfo, objectStore)
+		if err != nil {
+			return nil, err
+		}
+		adminClient, err := admin.New("rook-ceph-rgw-cross-namespace-store.cluster-ns.svc", "access", "secret", mockClient)
+		if err != nil {
+			return nil, err
+		}
+		return &cephobject.AdminOpsContext{Context: *msContext, AdminOpsUserAccessKey: "access", AdminOpsUserSecretKey: "secret", AdminOpsClient: adminClient}, nil
+	}
+	t.Cleanup(func() { newMultisiteAdminOpsCtxFunc = cephobject.NewMultisiteAdminOpsContext })
+	return fixture
+}
+
+func TestReconcileObjectStoreAccountDeniedCrossNamespace(t *testing.T) {
+	fixture := newCrossNamespaceAccountFixture(t, nil, false)
+
+	_, reconciled, err := fixture.reconciler.reconcile(reconcile.Request{NamespacedName: types.NamespacedName{Name: fixture.account.Name, Namespace: fixture.account.Namespace}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "allowUsersInNamespaces")
+	assert.False(t, fixture.accountDeleteCalled)
+	assert.False(t, fixture.rootUserDeleteCalled)
+	assert.Error(t, fixture.client.Get(fixture.ctx, types.NamespacedName{Name: generateRootUserSecretName(fixture.account), Namespace: fixture.account.Namespace}, &corev1.Secret{}))
+	assert.Contains(t, reconciled.Finalizers, "cephobjectstoreaccount.ceph.rook.io")
+}
+
+func TestReconcileObjectStoreAccountDeletionAfterAllowlistRemoval(t *testing.T) {
+	fixture := newCrossNamespaceAccountFixture(t, nil, true)
+
+	_, _, err := fixture.reconciler.reconcile(reconcile.Request{NamespacedName: types.NamespacedName{Name: fixture.account.Name, Namespace: fixture.account.Namespace}})
+	require.NoError(t, err)
+	assert.True(t, fixture.rootUserDeleteCalled)
+	assert.True(t, fixture.accountDeleteCalled)
+	recordingClient := fixture.client.(*recordingFinalizerClient)
+	require.NotEmpty(t, recordingClient.patchedFinalizers)
+	assert.Empty(t, recordingClient.patchedFinalizers[len(recordingClient.patchedFinalizers)-1])
+}
+
+func TestReconcileObjectStoreAccountConfiguredClusterNamespace(t *testing.T) {
+	ctx := t.Context()
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion,
+		&cephv1.CephObjectStoreAccount{}, &cephv1.CephObjectStoreAccountList{},
+		&cephv1.CephCluster{}, &cephv1.CephClusterList{},
+	)
+
+	account := &cephv1.CephObjectStoreAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: cephv1.SchemeGroupVersion.String(), Kind: "CephObjectStoreAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "configured-cluster-account",
+			Namespace:  "account-ns",
+			Finalizers: []string{"cephobjectstoreaccount.ceph.rook.io"},
+		},
+		Spec: cephv1.ObjectStoreAccountSpec{Store: "store", ClusterNamespace: "cluster-ns"},
+	}
+	accountNamespaceCluster := &cephv1.CephCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "account-cluster", Namespace: "account-ns"},
+		Status:     cephv1.ClusterStatus{Phase: k8sutil.ReadyStatus, CephStatus: &cephv1.CephStatus{Health: "HEALTH_OK"}},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(account, accountNamespaceCluster).Build()
+	r := &ReconcileObjectStoreAccount{client: cl, scheme: s, opManagerContext: ctx, recorder: events.NewFakeRecorder(50)}
+
+	res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: account.Name, Namespace: account.Namespace}})
+	require.NoError(t, err)
+	assert.True(t, res.Requeue)
+
+	updated := &cephv1.CephObjectStoreAccount{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: account.Name, Namespace: account.Namespace}, updated))
+	assert.Contains(t, updated.Finalizers, "cephobjectstoreaccount.ceph.rook.io")
+}
+
+func TestReconcileObjectStoreAccountDeletionRemovesFinalizerWhenConfiguredClusterMissing(t *testing.T) {
+	ctx := t.Context()
+	deletionTime := metav1.Now()
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion,
+		&cephv1.CephObjectStoreAccount{}, &cephv1.CephObjectStoreAccountList{},
+		&cephv1.CephCluster{}, &cephv1.CephClusterList{},
+	)
+
+	account := &cephv1.CephObjectStoreAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: cephv1.SchemeGroupVersion.String(), Kind: "CephObjectStoreAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "deleting-configured-cluster-account",
+			Namespace:         "account-ns",
+			Finalizers:        []string{"cephobjectstoreaccount.ceph.rook.io"},
+			DeletionTimestamp: &deletionTime,
+		},
+		Spec: cephv1.ObjectStoreAccountSpec{Store: "store", ClusterNamespace: "cluster-ns"},
+	}
+	accountNamespaceCluster := &cephv1.CephCluster{ObjectMeta: metav1.ObjectMeta{Name: "account-cluster", Namespace: "account-ns"}}
+	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(account, accountNamespaceCluster).Build()
+	recordingClient := &recordingFinalizerClient{Client: cl}
+	r := &ReconcileObjectStoreAccount{client: recordingClient, scheme: s, opManagerContext: ctx, recorder: events.NewFakeRecorder(50)}
+
+	res, reconciled, err := r.reconcile(reconcile.Request{NamespacedName: types.NamespacedName{Name: account.Name, Namespace: account.Namespace}})
+	require.NoError(t, err)
+	assert.False(t, res.Requeue)
+	assert.Empty(t, reconciled.Finalizers)
+	require.NotEmpty(t, recordingClient.patchedFinalizers)
+	assert.Empty(t, recordingClient.patchedFinalizers[len(recordingClient.patchedFinalizers)-1])
 }
 
 func TestGetAccountName(t *testing.T) {

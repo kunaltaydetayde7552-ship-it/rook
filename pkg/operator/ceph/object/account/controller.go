@@ -175,8 +175,11 @@ func (r *ReconcileObjectStoreAccount) reconcile(request reconcile.Request) (reco
 		r.updateStatus(k8sutil.ObservedGenerationNotAvailable, request.NamespacedName, k8sutil.EmptyStatus)
 	}
 
+	clusterNamespace := getClusterNamespace(cephObjectStoreAccount)
+
 	// Make sure a CephCluster is present otherwise do nothing
-	cephCluster, isReadyToReconcile, cephClusterExists, reconcileResponse := opcontroller.IsReadyToReconcile(r.opManagerContext, r.client, request.NamespacedName, controllerName)
+	clusterNamespacedName := types.NamespacedName{Name: request.Name, Namespace: clusterNamespace}
+	cephCluster, isReadyToReconcile, cephClusterExists, reconcileResponse := opcontroller.IsReadyToReconcile(r.opManagerContext, r.client, clusterNamespacedName, controllerName)
 	if !isReadyToReconcile {
 		// This handles the case where the Ceph Cluster is gone and we want to delete that CR
 		// We skip the deleteAccount() function since everything is gone already
@@ -199,7 +202,7 @@ func (r *ReconcileObjectStoreAccount) reconcile(request reconcile.Request) (reco
 	r.cephClusterSpec = &cephCluster.Spec
 
 	// Populate clusterInfo during each reconcile
-	r.clusterInfo, _, _, err = opcontroller.LoadClusterInfo(r.context, r.opManagerContext, request.NamespacedName.Namespace, r.cephClusterSpec)
+	r.clusterInfo, _, _, err = opcontroller.LoadClusterInfo(r.context, r.opManagerContext, clusterNamespace, r.cephClusterSpec)
 	if err != nil {
 		return reconcile.Result{}, *cephObjectStoreAccount, errors.Wrap(err, "failed to populate cluster info")
 	}
@@ -225,6 +228,13 @@ func (r *ReconcileObjectStoreAccount) reconcile(request reconcile.Request) (reco
 		return opcontroller.WaitForRequeueIfCephClusterNotReady, *cephObjectStoreAccount, err
 	}
 	r.objContext = opsCtx
+
+	// Cross-namespace accounts are allowed only when the object store explicitly
+	// allows the account namespace. Deletions skip only this admission check so
+	// removing the allowlist entry cannot prevent cleanup and finalizer removal.
+	if err := validateAccountNamespace(cephObjectStoreAccount, objectStore); err != nil {
+		return reconcile.Result{}, *cephObjectStoreAccount, err
+	}
 
 	// DELETE: the CR was deleted
 	if !cephObjectStoreAccount.GetDeletionTimestamp().IsZero() {
@@ -266,6 +276,27 @@ func (r *ReconcileObjectStoreAccount) reconcile(request reconcile.Request) (reco
 	r.updateStatusWithAccountID(observedGeneration, request.NamespacedName, accountID, secretName)
 
 	return reconcile.Result{}, *cephObjectStoreAccount, nil
+}
+
+func validateAccountNamespace(account *cephv1.CephObjectStoreAccount, store *cephv1.CephObjectStore) error {
+	if !account.GetDeletionTimestamp().IsZero() || account.Namespace == getClusterNamespace(account) {
+		return nil
+	}
+	if object.UserInNamespaceAllowed(account.Namespace, store.Spec.AllowUsersInNamespaces) {
+		return nil
+	}
+	return errors.Errorf(
+		"object store %q does not allow creating accounts namespace %q, the namespace must first be added to allowUsersInNamespaces",
+		store.Name,
+		account.Namespace)
+}
+
+// getClusterNamespace returns the namespace where the CephCluster and CephObjectStore are managed.
+func getClusterNamespace(cephObjectStoreAccount *cephv1.CephObjectStoreAccount) string {
+	if cephObjectStoreAccount.Spec.ClusterNamespace != "" {
+		return cephObjectStoreAccount.Spec.ClusterNamespace
+	}
+	return cephObjectStoreAccount.Namespace
 }
 
 // getAccountName returns the effective account name from the CR spec,

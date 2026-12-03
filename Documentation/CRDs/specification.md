@@ -2250,6 +2250,7 @@ ObjectStoreUserAccountRef
 <em>(Optional)</em>
 <p>AccountRef is a reference to a CephObjectStoreAccount to associate this user with.
 The referenced account must be in the same namespace as the user.
+The account&rsquo;s cluster namespace must match the user&rsquo;s cluster namespace.
 When set, the user is created as an account user with no default permissions,
 and resources created by this user are owned by the account.</p>
 </td>
@@ -12508,6 +12509,22 @@ string
 </tr>
 <tr>
 <td>
+<code>clusterNamespace</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ClusterNamespace is the namespace of the CephCluster and CephObjectStore that the account will be associated with.
+If not specified, the namespace of the CephObjectStoreAccount is used. When this differs from the account
+namespace, the account namespace must be listed in the CephObjectStore allowUsersInNamespaces field, or that
+field must contain &ldquo;*&rdquo;.
+This field is immutable.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>name</code><br/>
 <em>
 string
@@ -13266,6 +13283,7 @@ ObjectStoreUserAccountRef
 <em>(Optional)</em>
 <p>AccountRef is a reference to a CephObjectStoreAccount to associate this user with.
 The referenced account must be in the same namespace as the user.
+The account&rsquo;s cluster namespace must match the user&rsquo;s cluster namespace.
 When set, the user is created as an account user with no default permissions,
 and resources created by this user are owned by the account.</p>
 </td>

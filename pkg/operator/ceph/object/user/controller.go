@@ -557,12 +557,9 @@ func (r *ReconcileObjectStoreUser) initializeObjectStoreContext(u *cephv1.CephOb
 }
 
 func userInNamespaceAllowed(requestedNamespace string, allowedNamespaces []string) bool {
-	// Check if there is access to create the user in another namespace
-	for _, allowedNamespace := range allowedNamespaces {
-		if allowedNamespace == "*" || allowedNamespace == requestedNamespace {
-			log.NamespacedDebug(requestedNamespace, logger, "allow creating object user in namespace")
-			return true
-		}
+	if object.UserInNamespaceAllowed(requestedNamespace, allowedNamespaces) {
+		log.NamespacedDebug(requestedNamespace, logger, "allow creating object user in namespace")
+		return true
 	}
 	return false
 }
@@ -911,8 +908,9 @@ func (r *ReconcileObjectStoreUser) validateUser(u *cephv1.CephObjectStoreUser) e
 var waitForRequeueIfRGWAccountNotReady = reconcile.Result{Requeue: true, RequeueAfter: 10 * time.Second}
 
 // resolveAccountRef looks up the CephObjectStoreAccount referenced by accountRef, validates
-// that the store fields match, and returns the account ID. If the account is not yet ready,
-// it returns an empty account ID and a requeue result.
+// that the store and cluster namespace match, and returns the account ID. If the account is
+// not yet ready, it returns an empty account ID and a requeue result. A store or cluster
+// namespace mismatch is returned without requeue.
 func (r *ReconcileObjectStoreUser) resolveAccountRef(u *cephv1.CephObjectStoreUser) (string, reconcile.Result, error) {
 	nsName := opcontroller.NsName(u.Namespace, u.Name)
 	accountName := u.Spec.AccountRef.Name
@@ -929,6 +927,14 @@ func (r *ReconcileObjectStoreUser) resolveAccountRef(u *cephv1.CephObjectStoreUs
 	// Validate that the store field matches
 	if account.Spec.Store != u.Spec.Store {
 		return "", reconcile.Result{}, fmt.Errorf("store %q on CephObjectStoreUser does not match store %q on referenced CephObjectStoreAccount %q", u.Spec.Store, account.Spec.Store, accountName)
+	}
+
+	accountClusterNamespace := account.Namespace
+	if account.Spec.ClusterNamespace != "" {
+		accountClusterNamespace = account.Spec.ClusterNamespace
+	}
+	if userClusterNamespace := clusterStoreNamespace(u); accountClusterNamespace != userClusterNamespace {
+		return "", reconcile.Result{}, fmt.Errorf("CephObjectStoreAccount %q is in cluster namespace %q, but CephObjectStoreUser uses %q", accountName, accountClusterNamespace, userClusterNamespace)
 	}
 
 	// Wait for the account to be ready

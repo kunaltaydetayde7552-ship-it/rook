@@ -1444,6 +1444,18 @@ func InitializeObjectStoreContext(
 	return opsContext, store, nil
 }
 
+// UserInNamespaceAllowed reports whether requestedNamespace is explicitly
+// allowed by an object store namespace allowlist. An asterisk allows every
+// namespace; otherwise only exact namespace matches are allowed.
+func UserInNamespaceAllowed(requestedNamespace string, allowedNamespaces []string) bool {
+	for _, allowedNamespace := range allowedNamespaces {
+		if allowedNamespace == "*" || allowedNamespace == requestedNamespace {
+			return true
+		}
+	}
+	return false
+}
+
 func getObjectStore(k8sClient client.Client, ctx context.Context, storeName, namespace string) (*cephv1.CephObjectStore, error) {
 	store := &cephv1.CephObjectStore{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: storeName, Namespace: namespace}, store); err != nil {

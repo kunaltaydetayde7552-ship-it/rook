@@ -11,6 +11,11 @@ metadata:
 spec:
   # The object store in which the account will be created
   store: my-store
+  # The namespace of the CephCluster and CephObjectStore. Defaults to the account namespace.
+  # clusterNamespace: rook-ceph
+  # clusterNamespace is immutable once set.
+  # For a cross-namespace account, the object store must allow this namespace in
+  # allowUsersInNamespaces, or allow all namespaces with "*".
   # An optional name for the RGW account if different from the CephObjectStoreAccount CR name
   # name: "my-rgw-account"
   # An optional unique account ID. Format: RGW followed by 17 digits (e.g., RGW00889737169837717).

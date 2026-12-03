@@ -33,6 +33,7 @@ metadata:
   namespace: rook-ceph
 spec:
   store: my-store
+  # clusterNamespace: rook-ceph
 ```
 
 Create the account:
@@ -52,6 +53,7 @@ The account is ready when the `Phase` is `Ready`.
 ### Account Settings
 
 * `store`: The name of the `CephObjectStore` in which the account will be created. This field is **immutable** once set.
+* `clusterNamespace`: The namespace of the `CephCluster` and `CephObjectStore` in which the account will be created. Defaults to the namespace of the `CephObjectStoreAccount`. For a cross-namespace account, add the account namespace to the object store's `allowUsersInNamespaces`, or use `"*"` to allow all namespaces. This field is **immutable** once set.
 * `name`: An optional display name for the RGW account if different from the CR name.
 * `accountID`: An optional unique account identifier. Format must be `RGW` followed by 17 digits (e.g., `RGW00889737169837717`). If not specified, Ceph will auto-generate the account ID. This field is **immutable** once set.
 * `rootUser`: Optional configuration for the account root user.
@@ -83,7 +85,7 @@ When set, the user is created as an account user with no default permissions, an
 are owned by the account.
 
 !!! note
-    The `accountRef` field is **immutable** once set. The referenced account must be in the same namespace as the user.
+    The `accountRef` field is **immutable** once set. The referenced account must be in the same namespace as the user, and its cluster namespace must match the user's.
 
 ```yaml
 apiVersion: ceph.rook.io/v1

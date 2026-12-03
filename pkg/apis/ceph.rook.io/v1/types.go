@@ -2533,6 +2533,7 @@ type ObjectStoreUserSpec struct {
 	OpMask *[]ObjectUserOpMask `json:"opMask,omitempty"`
 	// AccountRef is a reference to a CephObjectStoreAccount to associate this user with.
 	// The referenced account must be in the same namespace as the user.
+	// The account's cluster namespace must match the user's cluster namespace.
 	// When set, the user is created as an account user with no default permissions,
 	// and resources created by this user are owned by the account.
 	// +optional
@@ -3125,6 +3126,7 @@ type CephObjectStoreAccount struct {
 }
 
 // ObjectStoreAccountSpec represents the spec of an RGW Account
+// +kubebuilder:validation:XValidation:message="clusterNamespace is immutable",rule="has(self.clusterNamespace) == has(oldSelf.clusterNamespace) && (!has(self.clusterNamespace) || self.clusterNamespace == oldSelf.clusterNamespace)"
 type ObjectStoreAccountSpec struct {
 	// Store is the CephObjectStore the account will be associated with
 	// +required
@@ -3132,6 +3134,13 @@ type ObjectStoreAccountSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:XValidation:message="store is immutable",rule="self == oldSelf"
 	Store string `json:"store,omitempty"`
+	// ClusterNamespace is the namespace of the CephCluster and CephObjectStore that the account will be associated with.
+	// If not specified, the namespace of the CephObjectStoreAccount is used. When this differs from the account
+	// namespace, the account namespace must be listed in the CephObjectStore allowUsersInNamespaces field, or that
+	// field must contain "*".
+	// This field is immutable.
+	// +optional
+	ClusterNamespace string `json:"clusterNamespace,omitempty"`
 	// Name is the desired display name of the RGW account if different from the CephObjectStoreAccount CR name.
 	// +optional
 	// +kubebuilder:validation:MinLength=1

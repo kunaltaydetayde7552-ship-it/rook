@@ -1314,6 +1314,84 @@ func TestResolveAccountRef(t *testing.T) {
 	})
 }
 
+func TestResolveAccountRefClusterNamespace(t *testing.T) {
+	ctx := t.Context()
+	s := scheme.Scheme
+	s.AddKnownTypes(cephv1.SchemeGroupVersion,
+		&cephv1.CephObjectStoreUser{},
+		&cephv1.CephObjectStoreAccount{},
+		&cephv1.CephObjectStoreAccountList{},
+	)
+
+	const accountID = "RGW12345678901234567"
+	tests := []struct {
+		name             string
+		userNamespace    string
+		userClusterNS    string
+		accountNamespace string
+		accountClusterNS string
+		wantErr          bool
+	}{
+		{
+			name:             "both default",
+			userNamespace:    namespace,
+			accountNamespace: namespace,
+		},
+		{
+			name:             "both explicit equal",
+			userNamespace:    "users",
+			userClusterNS:    "rook-ceph",
+			accountNamespace: "users",
+			accountClusterNS: "rook-ceph",
+		},
+		{
+			name:             "mismatch",
+			userNamespace:    "users",
+			userClusterNS:    "rook-ceph",
+			accountNamespace: "users",
+			accountClusterNS: "other",
+			wantErr:          true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &cephv1.CephObjectStoreAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "my-account", Namespace: tc.accountNamespace},
+				Spec: cephv1.ObjectStoreAccountSpec{
+					Store:            store,
+					ClusterNamespace: tc.accountClusterNS,
+				},
+				Status: &cephv1.ObjectStoreAccountStatus{
+					Phase:     k8sutil.ReadyStatus,
+					AccountID: accountID,
+				},
+			}
+			u := &cephv1.CephObjectStoreUser{
+				ObjectMeta: metav1.ObjectMeta{Name: "user1", Namespace: tc.userNamespace},
+				Spec: cephv1.ObjectStoreUserSpec{
+					Store:            store,
+					ClusterNamespace: tc.userClusterNS,
+					AccountRef:       cephv1.ObjectStoreUserAccountRef{Name: "my-account"},
+				},
+			}
+			cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(account).Build()
+			r := &ReconcileObjectStoreUser{client: cl, opManagerContext: ctx}
+
+			gotID, result, err := r.resolveAccountRef(u)
+			assert.False(t, result.Requeue)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `CephObjectStoreAccount "my-account" is in cluster namespace "other", but CephObjectStoreUser uses "rook-ceph"`)
+				assert.Empty(t, gotID)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, accountID, gotID)
+		})
+	}
+}
+
 func TestIsUserSync(t *testing.T) {
 	t.Run("DisplayName same", func(t *testing.T) {
 		a := admin.User{
