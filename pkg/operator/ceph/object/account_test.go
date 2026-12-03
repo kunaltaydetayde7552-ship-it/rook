@@ -29,6 +29,7 @@ import (
 	cephv1 "github.com/rook/rook/pkg/apis/ceph.rook.io/v1"
 	"github.com/rook/rook/pkg/clusterd"
 	cephclient "github.com/rook/rook/pkg/daemon/ceph/client"
+	"github.com/rook/rook/pkg/operator/k8sutil"
 	"github.com/rook/rook/pkg/operator/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -275,4 +276,32 @@ func TestValidateAccountID(t *testing.T) {
 			assert.ErrorContains(t, ValidateAccountID(id), "invalid account ID")
 		})
 	}
+}
+
+func TestForceDeleteAccountCrossNamespace(t *testing.T) {
+	const accountNamespace = "users"
+	spec := &cephv1.ClusterSpec{
+		DataDirHostPath: "/var/lib/rook",
+		CephVersion:     cephv1.CephVersionSpec{Image: "quay.io/ceph/ceph:v19"},
+	}
+	nsName := types.NamespacedName{Namespace: accountNamespace, Name: "my-account"}
+	clusterInfo := cephclient.AdminTestClusterInfo(purgeTestNamespace)
+	ownerRef := &metav1.OwnerReference{APIVersion: "ceph.rook.io/v1", Kind: "CephCluster", Name: purgeTestNamespace, UID: "cluster-uid"}
+	clusterInfo.OwnerInfo = k8sutil.NewOwnerInfoWithOwnerRef(ownerRef, purgeTestNamespace)
+	clusterdCtx := &clusterd.Context{Clientset: test.New(t, 1)}
+	opsCtx := &AdminOpsContext{Context: *NewContext(clusterdCtx, clusterInfo, "my-store")}
+
+	requeue, err := ForceDeleteAccount("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", nsName, opsCtx, validAccountID, spec)
+
+	assert.NoError(t, err)
+	assert.True(t, requeue)
+	jobs, err := clusterdCtx.Clientset.BatchV1().Jobs(purgeTestNamespace).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	args := jobs.Items[0].Spec.Template.Spec.Containers[0].Args
+	assert.Contains(t, args, "--keyring=/var/lib/rook/"+purgeTestNamespace+"/client.admin.keyring")
+	assert.Contains(t, args, "--conf=/var/lib/rook/"+purgeTestNamespace+"/"+purgeTestNamespace+".config")
+	jobs, err = clusterdCtx.Clientset.BatchV1().Jobs(accountNamespace).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
 }

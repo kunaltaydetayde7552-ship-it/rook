@@ -193,9 +193,9 @@ func makeAccountPurgeJob(uid types.UID, nsName types.NamespacedName, adminOpsCon
 		)
 	}
 	keyringFile := fmt.Sprintf("%s.keyring", clusterInfo.CephCred.Username)
-	keyringFilePath := fmt.Sprintf("%s/%s/%s", cephClusterSpec.DataDirHostPath, nsName.Namespace, keyringFile)
+	keyringFilePath := fmt.Sprintf("%s/%s/%s", cephClusterSpec.DataDirHostPath, clusterInfo.Namespace, keyringFile)
 	configFile := fmt.Sprintf("%s.config", clusterInfo.Namespace)
-	configFilePath := fmt.Sprintf("%s/%s/%s", cephClusterSpec.DataDirHostPath, nsName.Namespace, configFile)
+	configFilePath := fmt.Sprintf("%s/%s/%s", cephClusterSpec.DataDirHostPath, clusterInfo.Namespace, configFile)
 
 	args = append(args,
 		fmt.Sprintf("--keyring=%s", keyringFilePath),
@@ -213,7 +213,9 @@ func makeAccountPurgeJob(uid types.UID, nsName types.NamespacedName, adminOpsCon
 	}
 	timeToLive := int32(86400) // 24 hours
 
-	job := getJobTemplate(jobName, nsName.Namespace, labels, volumes, volumeMounts, args, cephClusterSpec, timeToLive)
+	// The job runs where the CephCluster lives. The account can be in another namespace
+	// (spec.clusterNamespace), and the job cannot be owned across namespaces.
+	job := getJobTemplate(jobName, clusterInfo.Namespace, labels, volumes, volumeMounts, args, cephClusterSpec, timeToLive)
 
 	k8sutil.AddRookVersionLabelToJob(job)
 	return job
